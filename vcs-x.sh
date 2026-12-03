@@ -149,7 +149,7 @@ _complete-repo-checkout() {
 _complete-repo-fetch() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local opts="-h --help"
-    local names=$(repo list -nr "^$cur" 2>/dev/null)
+    local names=$(repo list -r "^$cur" 2>/dev/null | sed "s/ : / /")
     local remotes="origin upstream $REPO_REMOTES"
     COMPREPLY+=($(compgen -W "$opts $names $remotes" -- "$cur"))
 }
@@ -168,7 +168,7 @@ _complete-repo-forall() {
 -v --verbose
 -j --jobs
 "
-    local names=$(repo list -nr "^$cur" 2>/dev/null)
+    local names=$(repo list -r "^$cur" 2>/dev/null | sed "s/ : / /")
     COMPREPLY=($(compgen -W "$opts $names" -- "$cur"))
 }
 
@@ -181,7 +181,7 @@ _complete-repo-help() {
 _complete-repo-ignore() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local opts="-h --help"
-    local names=$(repo list -nr "^$cur" 2>/dev/null)
+    local names=$(repo list -r "^$cur" 2>/dev/null | sed "s/ : / /")
     COMPREPLY+=($(compgen -W "$opts $names" -- "$cur"))
 }
 
@@ -244,7 +244,7 @@ _complete-repo-mirror() {
 _complete-repo-project() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local opts="-h --help -v --verbose"
-    local names=$(repo list -nr "^$cur" 2>/dev/null)
+    local names=$(repo list -r "^$cur" 2>/dev/null | sed "s/ : / /")
     COMPREPLY=($(compgen -W "$opts $names" -- "$cur"))
 }
 
@@ -285,7 +285,7 @@ _complete-repo-sync() {
 _complete-repo-unignore() {
     local cur="${COMP_WORDS[COMP_CWORD]}"
     local opts="-h --help"
-    local names=$(repo list -nr "^$cur" 2>/dev/null)
+    local names=$(repo list -r "^$cur" 2>/dev/null | sed "s/ : / /")
     COMPREPLY+=($(compgen -W "$opts $names" -- "$cur"))
 }
 
