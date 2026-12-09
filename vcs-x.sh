@@ -21,6 +21,14 @@ fi
 
 unset _vcs_x_source _vcs_x_dir
 
+git-handoff() {
+    local dir rc
+    dir="$(command git-handoff "$@")"
+    rc=$?
+    [ -n "$dir" ] && cd "$dir"
+    return $rc
+}
+
 _is_project() {
     repo list -n | grep -q -w -F "$1"
 }
@@ -81,6 +89,27 @@ _complete_git_gone() {
 }
 complete -F _complete_git_gone git-gone
 _git_gone() { _complete_git_gone; }
+
+_git_handoff_bash() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    COMPREPLY=()
+    if [[ $cur == -* ]]; then
+        COMPREPLY=($(compgen -W "--autostash" -- "$cur"))
+    else
+        COMPREPLY=($(compgen -A directory -S / -- "$cur"))
+    fi
+}
+complete -F _git_handoff_bash -o nospace git-handoff
+
+_git_handoff_zsh() {
+    _alternative \
+        'options:option:(--autostash)' \
+        'directories:directory:_files -/'
+}
+
+if [ -n "${ZSH_VERSION:-}" ]; then
+    command -v compdef >/dev/null 2>&1 && compdef _git_handoff_zsh git-handoff
+fi
 
 _complete_git_remote_checkout() {
     local cur=${COMP_WORDS[COMP_CWORD]}

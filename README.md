@@ -37,6 +37,20 @@ Removed worktree '/path/to/repo-bar'.
 Deleted branch bar (was 89abcde).
 ```
 
+### `git-handoff`
+
+Hands off the current branch between the main checkout and a worktree, and
+changes directory to where the branch ends up. A new target path creates a
+worktree. With `--autostash`, uncommitted changes are stashed and reapplied.
+
+```sh
+~/repo$ git-handoff ../repo-foo
+Handed off 'foo' out to /path/to/repo-foo
+~/repo-foo$ git-handoff ../repo
+Handed off 'foo' into /path/to/repo
+~/repo$ 
+```
+
 ### `git-remote-dup`
 
 Duplicates a Git remote. Commonly used remote names can be specified via the

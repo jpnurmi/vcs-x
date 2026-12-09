@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+
+# keep stdout for the final directory, which the shell wrapper cds into
+exec 3>&1 >&2
+trap 'printf "%s\n" "$PWD" >&3' EXIT
+
+_git_handoff_resolve_target() {
+    local target="$1" dir base resolved_dir
+
+    case "$target" in
+        "~") target="$HOME" ;;
+        "~/"*) target="$HOME${target#\~}" ;;
+    esac
+
+    dir="$(dirname "$target")"
+    base="$(basename "$target")"
+
+    case "$base" in
+        .|..) printf '%s\n' "$(cd "$target" 2>/dev/null && pwd -P)"; return 0 ;;
+    esac
+
+    if [ -d "$dir" ]; then
+        resolved_dir="$(cd "$dir" 2>/dev/null && pwd -P)" || return 1
+    else
+        case "$dir" in
+            /*) resolved_dir="$dir" ;;
+            *) resolved_dir="$(pwd -P)/$dir" ;;
+        esac
+    fi
+
+    printf '%s/%s\n' "${resolved_dir%/}" "$base"
+}
+
+_git_handoff_usage() {
+    echo "usage: git-handoff [--autostash] <source/target>" >&2
+    echo "       git-handoff [--autostash] <source> <target>" >&2
+}
+
+_git_handoff_is_git_checkout() {
+    git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1
+}
+
+_git_handoff_toplevel() {
+    git -C "$1" rev-parse --show-toplevel 2>/dev/null
+}
+
+_git_handoff_git_dir() {
+    git -C "$1" rev-parse --absolute-git-dir 2>/dev/null
+}
+
+_git_handoff_common_dir() {
+    git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null
+}
+
+_git_handoff_kind() {
+    local git_dir common_dir
+    git_dir="$(_git_handoff_git_dir "$1")" || return 1
+    common_dir="$(_git_handoff_common_dir "$1")" || return 1
+
+    if [ "$git_dir" = "$common_dir" ]; then
+        echo main
+    else
+        echo worktree
+    fi
+}
+
+_git_handoff_same_repo() {
+    [ "$(_git_handoff_common_dir "$1")" = "$(_git_handoff_common_dir "$2")" ]
+}
+
+_git_handoff_branch() {
+    git -C "$1" branch --show-current 2>/dev/null
+}
+
+_git_handoff_has_changes() {
+    ! git -C "$1" diff --quiet HEAD 2>/dev/null || ! git -C "$1" diff --cached --quiet HEAD 2>/dev/null
+}
+
+_git_handoff_ensure_clean() {
+    if _git_handoff_has_changes "$1"; then
+        echo "fatal: $2 has uncommitted changes" >&2
+        return 1
+    fi
+}
+
+_git_handoff_stash() {
+    git -C "$1" stash push -m "handoff: $2"
+}
+
+_git_handoff_is_empty_dir() {
+    [ -d "$1" ] && [ -z "$(find "$1" -mindepth 1 -maxdepth 1 2>/dev/null)" ]
+}
+
+_git_handoff_checkout_fallback() {
+    local checkout="$1" branch="$2" default try
+
+    default="$(git -C "$checkout" config init.defaultBranch 2>/dev/null || echo main)"
+    for try in "$default" main master; do
+        if [ "$try" != "$branch" ] && git -C "$checkout" show-ref --verify --quiet "refs/heads/$try"; then
+            git -C "$checkout" checkout "$try" || return 1
+            return 0
+        fi
+    done
+
+    echo "fatal: could not find a fallback branch to switch '$checkout' away from '$branch'" >&2
+    return 1
+}
+
+_git_handoff_do_from() {
+    local source="$1" autostash="$2"
+    local source_kind source_branch current_kind current_branch current_toplevel
+    local source_dirty=false current_dirty=false source_stashed=false current_stashed=false
+
+    source_kind="$(_git_handoff_kind "$source")" || return 1
+    source_branch="$(_git_handoff_branch "$source")"
+    if [ -z "$source_branch" ]; then
+        echo "fatal: source is not a git checkout or has detached HEAD" >&2
+        return 1
+    fi
+
+    current_kind="$(_git_handoff_kind .)" || return 1
+    current_branch="$(_git_handoff_branch .)"
+    current_toplevel="$(_git_handoff_toplevel .)"
+
+    _git_handoff_has_changes "$source" && source_dirty=true
+    _git_handoff_has_changes . && current_dirty=true
+
+    if $source_dirty && $current_dirty; then
+        echo "fatal: both source and current checkout have uncommitted changes" >&2
+        return 1
+    fi
+
+    if $source_dirty; then
+        if [ "$autostash" = true ]; then
+            _git_handoff_stash "$source" "$source_branch" || return 1
+            source_stashed=true
+        else
+            echo "fatal: source has uncommitted changes (use --autostash)" >&2
+            return 1
+        fi
+    fi
+
+    if $current_dirty; then
+        if [ "$autostash" = true ]; then
+            _git_handoff_stash . "${current_branch:-current}" || return 1
+            current_stashed=true
+        else
+            echo "fatal: current checkout has uncommitted changes (use --autostash)" >&2
+            return 1
+        fi
+    fi
+
+    case "$source_kind:$current_kind" in
+        worktree:main|worktree:worktree)
+            git worktree remove -f "$source" || return 1
+            git checkout "$source_branch" || return 1
+            ;;
+        main:worktree)
+            _git_handoff_checkout_fallback "$source" "$source_branch" || return 1
+            git checkout "$source_branch" || return 1
+            ;;
+        *)
+            echo "fatal: cannot hand off from '$source' into the current checkout" >&2
+            return 1
+            ;;
+    esac
+
+    if $current_stashed; then git stash pop; fi
+    if $source_stashed; then git stash pop; fi
+    echo "Handed off '$source_branch' into $current_toplevel"
+}
+
+_git_handoff_do_to_new() {
+    local target="$1" autostash="$2"
+    local current_kind current_branch current_toplevel repo_common current_stashed=false
+
+    current_kind="$(_git_handoff_kind .)" || return 1
+    current_branch="$(_git_handoff_branch .)"
+    current_toplevel="$(_git_handoff_toplevel .)"
+    repo_common="$(_git_handoff_common_dir .)"
+
+    if [ -z "$current_branch" ]; then
+        echo "fatal: detached HEAD — checkout a branch first" >&2
+        return 1
+    fi
+
+    if _git_handoff_has_changes .; then
+        if [ "$autostash" = true ]; then
+            _git_handoff_stash . "$current_branch" || return 1
+            current_stashed=true
+        else
+            echo "fatal: current checkout has uncommitted changes (use --autostash)" >&2
+            return 1
+        fi
+    fi
+
+    mkdir -p "$(dirname "$target")" 2>/dev/null || return 1
+
+    if [ "$current_kind" = main ]; then
+        _git_handoff_checkout_fallback . "$current_branch" || return 1
+        git worktree add "$target" "$current_branch" || return 1
+    else
+        cd "$(dirname "$target")" || return 1
+        git --git-dir="$repo_common" worktree remove "$current_toplevel" || return 1
+        git --git-dir="$repo_common" worktree add "$target" "$current_branch" || return 1
+    fi
+    if $current_stashed; then git -C "$target" stash pop; fi
+    echo "Handed off '$current_branch' out to $target"
+    cd "$target" || return 1
+}
+
+_git_handoff_do_to_existing() {
+    local target="$1" autostash="$2"
+    local current_kind target_kind current_branch current_toplevel repo_common current_stashed=false
+
+    current_kind="$(_git_handoff_kind .)" || return 1
+    target_kind="$(_git_handoff_kind "$target")" || return 1
+    current_branch="$(_git_handoff_branch .)"
+    current_toplevel="$(_git_handoff_toplevel .)"
+    repo_common="$(_git_handoff_common_dir .)"
+
+    if [ -z "$current_branch" ]; then
+        echo "fatal: detached HEAD — checkout a branch first" >&2
+        return 1
+    fi
+
+    if _git_handoff_has_changes .; then
+        if [ "$autostash" = true ]; then
+            _git_handoff_stash . "$current_branch" || return 1
+            current_stashed=true
+        else
+            echo "fatal: current checkout has uncommitted changes (use --autostash)" >&2
+            return 1
+        fi
+    fi
+
+    _git_handoff_ensure_clean "$target" "target" || return 1
+
+    case "$current_kind:$target_kind" in
+        worktree:main)
+            cd "$target" || return 1
+            git worktree remove -f "$current_toplevel" || return 1
+            git checkout "$current_branch" || return 1
+            ;;
+        main:worktree)
+            git worktree remove -f "$target" || return 1
+            _git_handoff_checkout_fallback . "$current_branch" || return 1
+            git worktree add "$target" "$current_branch" || return 1
+            cd "$target" || return 1
+            ;;
+        worktree:worktree)
+            git worktree remove -f "$target" || return 1
+            cd "$(dirname "$target")" || return 1
+            git --git-dir="$repo_common" worktree remove "$current_toplevel" || return 1
+            git --git-dir="$repo_common" worktree add "$target" "$current_branch" || return 1
+            cd "$target" || return 1
+            ;;
+        *)
+            echo "fatal: cannot hand off the current checkout to '$target'" >&2
+            return 1
+            ;;
+    esac
+
+    if $current_stashed; then git stash pop; fi
+    echo "Handed off '$current_branch' into $target"
+}
+
+_git_handoff_infer_mode() {
+    local target="$1" current_kind target_kind current_toplevel
+
+    if [ ! -e "$target" ]; then
+        echo to
+        return 0
+    fi
+
+    if [ ! -d "$target" ]; then
+        echo "fatal: target exists and is not a directory" >&2
+        return 1
+    fi
+
+    current_toplevel="$(_git_handoff_toplevel .)"
+    if [ "${target%/}" = "$current_toplevel" ]; then
+        echo "fatal: target is the current worktree" >&2
+        return 1
+    fi
+
+    if ! _git_handoff_is_git_checkout "$target"; then
+        if _git_handoff_is_empty_dir "$target"; then
+            echo to
+            return 0
+        fi
+        echo "fatal: target exists and is not an empty directory or git checkout" >&2
+        return 1
+    fi
+
+    if ! _git_handoff_same_repo . "$target"; then
+        echo "fatal: target is not a checkout of the current repository" >&2
+        return 1
+    fi
+
+    current_kind="$(_git_handoff_kind .)" || return 1
+    target_kind="$(_git_handoff_kind "$target")" || return 1
+
+    local current_branch target_branch default_branch remote
+    current_branch="$(_git_handoff_branch .)"
+    target_branch="$(_git_handoff_branch "$target")"
+    for remote in $(git remote 2>/dev/null); do
+        default_branch="$(git symbolic-ref "refs/remotes/$remote/HEAD" 2>/dev/null | sed "s@^refs/remotes/$remote/@@")"
+        [ -n "$default_branch" ] && break
+    done
+    : "${default_branch:=main}"
+
+    case "$current_kind:$target_kind" in
+        main:worktree)
+            case "$current_branch" in
+                "$default_branch"|main|master) echo from ;;
+                *)
+                    echo "fatal: ambiguous handoff direction between current checkout and '$target'" >&2
+                    echo "hint: specify both source and target: 'git-handoff <source> <target>'" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
+        worktree:main)
+            case "$target_branch" in
+                "$default_branch"|main|master) echo to ;;
+                *)
+                    echo "fatal: ambiguous handoff direction between current checkout and '$target'" >&2
+                    echo "hint: specify both source and target: 'git-handoff <source> <target>'" >&2
+                    return 1
+                    ;;
+            esac
+            ;;
+        worktree:worktree)
+            echo "fatal: ambiguous handoff direction between current checkout and '$target'" >&2
+            echo "hint: specify both source and target: 'git-handoff <source> <target>'" >&2
+            return 1
+            ;;
+        *)
+            echo "fatal: cannot hand off between two main checkouts" >&2
+            return 1
+            ;;
+    esac
+}
+
+_git_handoff_do() {
+    local mode="$1" target="$2" autostash="$3"
+
+    case "$mode" in
+        from)
+            if [ ! -d "$target" ] || ! _git_handoff_is_git_checkout "$target"; then
+                echo "fatal: source must be an existing git checkout" >&2
+                return 1
+            fi
+            if ! _git_handoff_same_repo . "$target"; then
+                echo "fatal: source is not a checkout of the current repository" >&2
+                return 1
+            fi
+            if [ "$target" = "$(_git_handoff_toplevel .)" ]; then
+                echo "fatal: source is the current worktree" >&2
+                return 1
+            fi
+            _git_handoff_do_from "$target" "$autostash"
+            ;;
+        to)
+            if [ -e "$target" ] && [ ! -d "$target" ]; then
+                echo "fatal: target exists and is not a directory" >&2
+                return 1
+            fi
+            if [ -d "$target" ] && _git_handoff_is_git_checkout "$target"; then
+                if ! _git_handoff_same_repo . "$target"; then
+                    echo "fatal: target is not a checkout of the current repository" >&2
+                    return 1
+                fi
+                if [ "$target" = "$(_git_handoff_toplevel .)" ]; then
+                    echo "fatal: target is the current worktree" >&2
+                    return 1
+                fi
+                _git_handoff_do_to_existing "$target" "$autostash"
+            else
+                if [ -d "$target" ] && ! _git_handoff_is_empty_dir "$target"; then
+                    echo "fatal: target exists and is not an empty directory" >&2
+                    return 1
+                fi
+                _git_handoff_do_to_new "$target" "$autostash"
+            fi
+            ;;
+    esac
+}
+
+git-handoff() {
+    local autostash=false target="" target2="" arg
+
+    for arg in "$@"; do
+        case "$arg" in
+            --autostash) autostash=true ;;
+            -*)
+                _git_handoff_usage
+                return 1
+                ;;
+            *)
+                if [ -z "$target" ]; then
+                    target="$arg"
+                elif [ -z "$target2" ]; then
+                    target2="$arg"
+                else
+                    _git_handoff_usage
+                    return 1
+                fi
+                ;;
+        esac
+    done
+
+    if [ -z "$target" ]; then
+        _git_handoff_usage
+        return 1
+    fi
+
+    if [ -z "$target2" ]; then
+        local resolved mode
+        resolved="$(_git_handoff_resolve_target "$target")" || return 1
+        mode="$(_git_handoff_infer_mode "$resolved")" || return 1
+        _git_handoff_do "$mode" "$resolved" "$autostash"
+    else
+        local source resolved
+        source="$(_git_handoff_resolve_target "$target")" || return 1
+        resolved="$(_git_handoff_resolve_target "$target2")" || return 1
+        _git_handoff_do from "$source" "$autostash" || return 1
+        if [ "$resolved" != "$(pwd -P)" ]; then
+            _git_handoff_do to "$resolved" "$autostash"
+        fi
+    fi
+}
+
+git-handoff "$@"
