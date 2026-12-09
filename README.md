@@ -19,6 +19,24 @@ $ echo 'source ~/.vcs-x/vcs-x.sh' >> ~/.bashrc
 
 ## Usage
 
+### `git-gone`
+
+Fetches all remotes and deletes local branches whose upstream is gone.
+Worktrees of gone branches are left alone unless their paths are given.
+With `--dry-run`, prints the commands without fetching.
+
+```sh
+$ git gone
+Fetching origin
+Deleted branch foo (was 1234567).
+Note: leaving worktree '/path/to/repo-bar' for gone branch 'bar' (specify its path to remove it).
+
+$ git gone ../repo-bar
+Fetching origin
+Removed worktree '/path/to/repo-bar'.
+Deleted branch bar (was 89abcde).
+```
+
 ### `git-remote-dup`
 
 Duplicates a Git remote. Commonly used remote names can be specified via the

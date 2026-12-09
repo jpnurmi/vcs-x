@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+
+dry_run=
+paths=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dry-run) dry_run="echo" ;;
+        --) shift; paths+=("$@"); break ;;
+        -*) echo "usage: git gone [--dry-run] [--] [<worktree>...]" >&2; exit 1 ;;
+        *) paths+=("$1") ;;
+    esac
+    shift
+done
+
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir) || exit 1
+for i in "${!paths[@]}"; do
+    path=$(git -C "${paths[i]}" rev-parse --show-toplevel) || exit 1
+    if [ "$(git -C "$path" rev-parse --path-format=absolute --git-common-dir)" != "$common_dir" ]; then
+        echo "fatal: '${paths[i]}' is not a worktree of this repository" >&2
+        exit 1
+    fi
+    paths[i]="$path"
+done
+
+# keep git commands usable when removing the current worktree
+cd "$common_dir" || exit 1
+
+if [ -n "$dry_run" ]; then
+    echo "Dry run: using existing remote-tracking refs (fetch skipped)."
+else
+    git fetch --all --prune
+fi
+
+main_branch=$(git worktree list --porcelain | sed -n '1,/^$/p' | sed -n 's|^branch refs/heads/||p')
+git branch -vv \
+    | awk '/: gone]/{if ($1 == "*" || $1 == "+") print $2; else print $1}' \
+    | while read -r b; do
+          case "$b" in main|master|"$main_branch") continue ;; esac
+          worktrees=()
+          while IFS= read -r path; do
+              if [ "${#paths[@]}" -gt 0 ]; then
+                  matched=false
+                  for target in "${paths[@]}"; do
+                      if [ "$path" = "$target" ]; then
+                          matched=true
+                          break
+                      fi
+                  done
+                  $matched || continue
+              fi
+              worktrees+=("$path")
+          done < <(git worktree list --porcelain \
+              | awk -v b="$b" 'BEGIN {RS=""; FS="\n"} NR > 1 {for (i = 1; i <= NF; i++) if ($i == "branch refs/heads/" b) {sub(/^worktree /, "", $1); print $1}}')
+          if [ "${#paths[@]}" -eq 0 ] && [ "${#worktrees[@]}" -gt 0 ]; then
+              for path in "${worktrees[@]}"; do
+                  echo "Note: leaving worktree '$path' for gone branch '$b' (specify its path to remove it)."
+              done
+              continue
+          fi
+          if [ "${#paths[@]}" -gt 0 ] && [ "${#worktrees[@]}" -eq 0 ]; then
+              continue
+          fi
+          for path in "${worktrees[@]}"; do
+              $dry_run git worktree remove -f "$path" || continue 2
+              [ -n "$dry_run" ] || echo "Removed worktree '$path'."
+          done
+          $dry_run git branch -D "$b"
+      done

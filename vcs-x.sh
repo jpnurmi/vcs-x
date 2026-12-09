@@ -73,6 +73,15 @@ _comp_idx() {
     echo $idx
 }
 
+_complete_git_gone() {
+    local cur=${COMP_WORDS[COMP_CWORD]}
+    local opts="--dry-run"
+    local worktrees="$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | tail -n +2)"
+    COMPREPLY=($(compgen -W "$opts $worktrees" -- $cur))
+}
+complete -F _complete_git_gone git-gone
+_git_gone() { _complete_git_gone; }
+
 _complete_git_remote_checkout() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local opts="-h --help -r --rebase -t --track --no-track"
