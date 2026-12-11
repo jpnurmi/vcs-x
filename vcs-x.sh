@@ -316,7 +316,8 @@ _complete-repo-sync() {
 -t --smart-tag
 --no-repo-verify
 "
-    COMPREPLY=($(compgen -W "$opts" -- "$cur"))
+    local names=$(repo list -r "^$cur" 2>/dev/null | sed "s/ : / /")
+    COMPREPLY=($(compgen -W "$opts $names" -- "$cur"))
     _complete-repo-manifest-name
 }
 
